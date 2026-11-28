@@ -5,6 +5,7 @@ import com.dujie.core.zookeeper.service.ZookeeperDomainService;
 import com.dujie.model.node.NodeMode;
 import com.dujie.model.node.ZkNode;
 import io.javalin.http.Context;
+import org.apache.zookeeper.KeeperException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -114,24 +115,37 @@ public class NodeApi {
      */
     public void createNode(Context ctx) {
         String serverId = ctx.pathParam("serverId");
+        CreateNodeForm form = parseBody(ctx, CreateNodeForm.class);
+        if (form == null) {
+            ctx.status(400);
+            ctx.json(Map.of("error", "Invalid request body"));
+            return;
+        }
+        if (form.name == null || form.name.isBlank()) {
+            ctx.status(400);
+            ctx.json(Map.of("error", "Node name is required"));
+            return;
+        }
+        if (form.name.contains("/") || form.name.contains("..")) {
+            ctx.status(400);
+            ctx.json(Map.of("error", "Invalid node name"));
+            return;
+        }
+        String parentPath = form.path != null && !form.path.isBlank() ? form.path : "/";
+        String fullPath = parentPath.endsWith("/") ? parentPath + form.name : parentPath + "/" + form.name;
         try {
-            CreateNodeForm form = ctx.bodyAsClass(CreateNodeForm.class);
-            if (form.name == null || form.name.isBlank()) {
-                ctx.status(400);
-                ctx.json(Map.of("error", "Node name is required"));
-                return;
-            }
-            if (form.name.contains("/") || form.name.contains("..")) {
-                ctx.status(400);
-                ctx.json(Map.of("error", "Invalid node name"));
-                return;
-            }
-            String parentPath = form.path != null && !form.path.isBlank() ? form.path : "/";
-            String fullPath = parentPath.endsWith("/") ? parentPath + form.name : parentPath + "/" + form.name;
             NodeMode mode = form.mode != null ? NodeMode.valueOf(form.mode.toUpperCase()) : NodeMode.PERSISTENT;
             zookeeperDomainService.create(serverId, fullPath, form.data != null ? form.data : "", mode);
             ctx.json(Map.of("path", fullPath));
         } catch (Exception e) {
+            if (isPermissionDenied(e)) {
+                // Expected for read-only system nodes such as /zookeeper/config;
+                // report it as a client error instead of a scary server failure.
+                LOG.warn("Create node denied by ACL: {}", fullPath);
+                ctx.status(403);
+                ctx.json(Map.of("error", permissionDeniedMessage("create", fullPath)));
+                return;
+            }
             LOG.error("Failed to create node", e);
             ctx.status(500);
             ctx.json(Map.of("error", "Failed to create node"));
@@ -143,11 +157,22 @@ public class NodeApi {
      */
     public void updateNode(Context ctx) {
         String serverId = ctx.pathParam("serverId");
+        UpdateNodeForm form = parseBody(ctx, UpdateNodeForm.class);
+        if (form == null || form.path == null || form.path.isBlank()) {
+            ctx.status(400);
+            ctx.json(Map.of("error", "Node path is required"));
+            return;
+        }
         try {
-            UpdateNodeForm form = ctx.bodyAsClass(UpdateNodeForm.class);
             zookeeperDomainService.setData(serverId, form.path, form.data);
             ctx.json(Map.of("path", form.path, "status", "updated"));
         } catch (Exception e) {
+            if (isPermissionDenied(e)) {
+                LOG.warn("Update node denied by ACL: {}", form.path);
+                ctx.status(403);
+                ctx.json(Map.of("error", permissionDeniedMessage("update", form.path)));
+                return;
+            }
             LOG.error("Failed to update node", e);
             ctx.status(500);
             ctx.json(Map.of("error", "Failed to update node"));
@@ -161,27 +186,65 @@ public class NodeApi {
         String serverId = ctx.pathParam("serverId");
         String path = ctx.queryParam("path");
         if (path == null || path.isBlank()) {
-            try {
-                DeleteNodeForm form = ctx.bodyAsClass(DeleteNodeForm.class);
-                if (form.paths != null && !form.paths.isEmpty()) {
-                    zookeeperDomainService.delete(serverId, form.paths);
-                    ctx.json(Map.of("deleted", form.paths));
-                    return;
-                }
-            } catch (Exception e) {
-                LOG.debug("Failed to parse delete body as DeleteNodeForm", e);
+            DeleteNodeForm form = parseBody(ctx, DeleteNodeForm.class);
+            if (form != null && form.paths != null && !form.paths.isEmpty()) {
+                deleteNodes(ctx, serverId, form.paths);
+                return;
             }
             ctx.status(400);
             ctx.json(Map.of("error", "path query parameter or paths in body required"));
             return;
         }
+        deleteNodes(ctx, serverId, List.of(path));
+    }
+
+    private void deleteNodes(Context ctx, String serverId, List<String> paths) {
         try {
-            zookeeperDomainService.delete(serverId, List.of(path));
-            ctx.json(Map.of("deleted", path));
+            zookeeperDomainService.delete(serverId, paths);
+            ctx.json(Map.of("deleted", paths));
         } catch (Exception e) {
+            if (isPermissionDenied(e)) {
+                LOG.warn("Delete node denied by ACL: {}", paths);
+                ctx.status(403);
+                ctx.json(Map.of("error", permissionDeniedMessage("delete", String.join(", ", paths))));
+                return;
+            }
+            LOG.error("Failed to delete nodes {}", paths, e);
             ctx.status(500);
             ctx.json(Map.of("error", "Failed to delete node"));
         }
+    }
+
+    private static <T> T parseBody(Context ctx, Class<T> type) {
+        try {
+            return ctx.bodyAsClass(type);
+        } catch (Exception e) {
+            LOG.debug("Failed to parse request body as {}", type.getSimpleName(), e);
+            return null;
+        }
+    }
+
+    /** True when ZooKeeper itself rejected the call because of an ACL. */
+    private static boolean isPermissionDenied(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof KeeperException.NoAuthException) {
+                return true;
+            }
+            if (current == current.getCause()) {
+                return false;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static String permissionDeniedMessage(String action, String target) {
+        String path = target == null || target.isBlank() ? "the requested node" : target;
+        return "ZooKeeper denied " + action + " for " + path
+                + ": the ACL of this node does not grant the operation."
+                + " System paths such as /zookeeper and /zookeeper/config are read-only"
+                + " (world:anyone:r) and require super-user credentials.";
     }
 
     /**
