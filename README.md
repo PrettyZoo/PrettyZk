@@ -64,9 +64,11 @@ npm run web:dev          # http://localhost:5173, proxies /api and /ws to 8080
 ### Release (all platforms at once)
 
 ```bash
-git tag v3.0.1
-git push origin v3.0.1
+git tag 3.0.1
+git push origin 3.0.1
 ```
+
+Tag names are bare versions, without a `v` prefix.
 
 A single GitHub Actions matrix builds macOS arm64/x64, Windows x64 and
 Linux x64, then attaches every installer to one draft release. Native

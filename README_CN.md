@@ -63,9 +63,11 @@ npm run web:dev          # http://localhost:5173，/api 与 /ws 代理到 8080
 ### 发布（一次产出全平台）
 
 ```bash
-git tag v3.0.1
-git push origin v3.0.1
+git tag 3.0.1
+git push origin 3.0.1
 ```
+
+tag 名使用纯版本号，不加 `v` 前缀。
 
 一个 GitHub Actions 矩阵并行构建 macOS arm64/x64、Windows x64、Linux x64，
 并把所有安装包汇总到同一个 draft release。macOS 无法可靠交叉产出 Windows
