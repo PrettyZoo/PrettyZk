@@ -2,7 +2,12 @@
 
 import { backendState } from './backend.ts'
 
-const DEFAULT_TIMEOUT = 30000 // 30s; connect waits for the TreeCache snapshot
+const DEFAULT_TIMEOUT = 30000 // 30s for ordinary API calls
+// A connect blocks until the ZK session is established (or the configured
+// connection timeout expires, e.g. 60s), so it needs a longer budget than the
+// server-side connection timeout. Otherwise the request aborts in the UI while
+// the backend keeps connecting and may end up connected behind a "failed" UI.
+const CONNECT_TIMEOUT = 120000
 const BACKEND_WAIT_TIMEOUT = 180000 // Rust waits 120s for a port + 30s health
 
 const backendWindow = typeof window !== 'undefined' ? window : null
@@ -120,10 +125,10 @@ export async function wsUrl(path: string): Promise<string> {
   return `${protocol}//${window.location.host}${path}`
 }
 
-async function request(path: string, options: RequestInit = {}) {
+async function request(path: string, options: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT) {
   const base = await backendUrl()
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT)
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
 
   try {
     const url = `${base}${path}`
@@ -159,7 +164,8 @@ export const api = {
   getServer: (id: string) => request(`/api/servers/${encodeURIComponent(id)}`),
   saveServer: (data: unknown) => request('/api/servers', { method: 'POST', body: JSON.stringify(data) }),
   deleteServer: (id: string) => request(`/api/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  connect: (id: string) => request(`/api/servers/${encodeURIComponent(id)}/connect`, { method: 'POST' }),
+  connect: (id: string) =>
+    request(`/api/servers/${encodeURIComponent(id)}/connect`, { method: 'POST' }, CONNECT_TIMEOUT),
   disconnect: (id: string) => request(`/api/servers/${encodeURIComponent(id)}/disconnect`, { method: 'POST' }),
 
   listChildren: (serverId: string, path = '/', offset = 0, limit = 5000) =>
