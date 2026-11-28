@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,6 +41,48 @@ struct BackendState {
 
 fn path_str(p: &Path) -> &str {
     p.to_str().unwrap_or("<non-utf8-path>")
+}
+
+/// Tauri's resource resolver returns verbatim paths (`\\?\C:\...`) on Windows.
+/// `CreateProcess` accepts them, but Java's launcher cannot resolve them inside
+/// `-cp`, so the backend dies with `ClassNotFoundException` before printing the
+/// ready marker. Strip the prefix before handing the directory to Java.
+#[cfg(windows)]
+fn plain_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+
+    let (mut plain, verbatim) = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => (PathBuf::from(format!("{}:\\", drive as char)), true),
+        Prefix::VerbatimUNC(server, share) => (
+            PathBuf::from(format!(
+                r"\\{}\{}",
+                server.to_string_lossy(),
+                share.to_string_lossy()
+            )),
+            true,
+        ),
+        _ => (path.to_path_buf(), false),
+    };
+    if !verbatim {
+        return plain;
+    }
+
+    for component in components {
+        if !matches!(component, Component::RootDir) {
+            plain.push(component.as_os_str());
+        }
+    }
+    plain
+}
+
+#[cfg(not(windows))]
+fn plain_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn java_binary(base: &Path) -> Option<PathBuf> {
@@ -84,7 +126,7 @@ fn backend_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .iter()
         .find(|dir| dir.join("runtime").exists() || dir.join("app").join("lib").exists())
     {
-        return Ok(found.clone());
+        return Ok(plain_path(found));
     }
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -92,7 +134,7 @@ fn backend_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .unwrap_or_else(|| Path::new("."));
     let staged = repo_root.join("build").join("desktop");
     if staged.join("runtime").exists() {
-        return Ok(staged);
+        return Ok(plain_path(&staged));
     }
 
     let install_dist = repo_root
@@ -101,7 +143,7 @@ fn backend_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .join("install")
         .join("app");
     if install_dist.join("lib").exists() {
-        return Ok(install_dist);
+        return Ok(plain_path(&install_dist));
     }
 
     let looked_in = candidates
@@ -258,6 +300,41 @@ fn append_log(path: &Path, line: &str) {
     }
 }
 
+/// Read a child stream line by line, appending each line to the log.
+///
+/// `BufRead::lines` yields an error for lines that are not valid UTF-8, and
+/// `flatten` silently drops them. The JVM launcher writes startup errors using
+/// the OS ANSI codepage, so on a Chinese Windows install the most useful line
+/// was the one being discarded. Decode lossily instead.
+fn forward_output<R: Read>(stream: R, log: &Path, mut inspect: impl FnMut(&str)) {
+    let mut reader = BufReader::new(stream);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        while matches!(buffer.last(), Some(b'\n') | Some(b'\r')) {
+            buffer.pop();
+        }
+        let line = String::from_utf8_lossy(&buffer);
+        append_log(log, &line);
+        inspect(&line);
+    }
+}
+
+fn backend_exit_code(app: &tauri::AppHandle) -> Option<i32> {
+    let state = app.try_state::<BackendState>()?;
+    let mut guard = state.child.lock().ok()?;
+    let child = guard.as_mut()?;
+    child
+        .try_wait()
+        .ok()
+        .flatten()
+        .and_then(|status| status.code())
+}
+
 fn stop_backend(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<BackendState>() {
         if let Ok(mut guard) = state.child.lock() {
@@ -366,8 +443,7 @@ fn run_backend(
     let (port_tx, port_rx) = mpsc::channel();
     let stdout_log = log.to_path_buf();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().flatten() {
-            append_log(&stdout_log, &line);
+        forward_output(stdout, &stdout_log, |line| {
             if let Some(port) = line.split(READY_MARKER).nth(1) {
                 if let Ok(port) = port.trim().parse::<u16>() {
                     let _ = port_tx.send(port);
@@ -381,21 +457,23 @@ fn run_backend(
                     }
                 }
             }
-        }
+        });
     });
 
     let stderr_log = log.to_path_buf();
     std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().flatten() {
-            append_log(&stderr_log, &line);
-        }
+        forward_output(stderr, &stderr_log, |_| {});
     });
 
     let port = match port_rx.recv_timeout(Duration::from_secs(120)) {
         Ok(port) => port,
         Err(_) => {
+            let exit_code = backend_exit_code(app);
             stop_backend(app);
-            return Err("backend did not report a port within 120 seconds".to_string());
+            return Err(match exit_code {
+                Some(code) => format!("backend exited before reporting a port (exit code {code})"),
+                None => "backend did not report a port within 120 seconds".to_string(),
+            });
         }
     };
 
