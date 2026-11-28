@@ -29,7 +29,7 @@ subprojects {
         }
     }
     group 'com.dujie'
-    version '3.0.0'
+    version '3.0.1'
 
     checkstyle {
         toolVersion = '14.4.0'

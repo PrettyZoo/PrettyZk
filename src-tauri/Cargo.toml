@@ -1,6 +1,6 @@
 [package]
 name = "prettyzoo"
-version = "3.0.0"
+version = "3.0.1"
 description = "Pretty nice Zookeeper GUI"
 authors = ["vran"]
 edition = "2021"
