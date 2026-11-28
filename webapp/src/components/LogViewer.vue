@@ -21,60 +21,85 @@
           <div class="log-line">{{ item.text }}</div>
         </template>
       </n-virtual-list>
-      <div v-else class="log-empty">{{ t('log.connecting') }}</div>
-      <div v-if="connected" class="log-status">{{ t('log.streaming') }}</div>
-      <div v-else class="log-status">{{ t('log.connecting') }}</div>
+      <div v-else class="log-empty">{{ t('log.empty') }}</div>
+      <div class="log-status">{{ statusText }}</div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { NButton, NVirtualList } from 'naive-ui'
 import { t } from '../i18n.ts'
-import { httpUrl } from '../api.ts'
+import { api } from '../api.ts'
 
 const emit = defineEmits(['back'])
 const MAX_LINES = 10000
+const POLL_INTERVAL_MS = 1000
+
 const logs = ref<{ id: number; text: string }[]>([])
-const connected = ref(false)
+const status = ref<'connecting' | 'streaming' | 'retrying'>('connecting')
 const listRef = ref<any>(null)
-let eventSource: EventSource | null = null
+
+// Byte offset of the log file that we already rendered. -1 asks the backend
+// for the newest lines, which is also what happens after a log rotation.
+let offset = -1
+let timer: ReturnType<typeof setInterval> | null = null
 let nextId = 0
 let disposed = false
+let polling = false
 
-onMounted(async () => {
-  try {
-    const url = await httpUrl('/api/logs/stream')
-    if (disposed) return
-    eventSource = new EventSource(url)
-    eventSource.addEventListener('log', (event) => {
-      logs.value.push({ id: ++nextId, text: (event as MessageEvent).data })
-      if (logs.value.length > MAX_LINES) {
-        logs.value.splice(0, logs.value.length - MAX_LINES)
-      }
-      nextTick(() => {
-        listRef.value?.scrollTo?.({ position: 'bottom' })
-      })
-    })
-    eventSource.onopen = () => {
-      connected.value = true
-    }
-    eventSource.onerror = () => {
-      connected.value = false
-    }
-  } catch (e: any) {
-    logs.value.push({ id: ++nextId, text: t('log.connectFailed', { msg: e.message }) })
-  }
+const statusText = computed(() => {
+  if (status.value === 'streaming') return t('log.streaming')
+  if (status.value === 'retrying') return t('log.retrying')
+  return t('log.connecting')
+})
+
+onMounted(() => {
+  void poll()
+  timer = setInterval(() => void poll(), POLL_INTERVAL_MS)
 })
 
 onUnmounted(() => {
   disposed = true
-  if (eventSource) {
-    eventSource.close()
-    eventSource = null
+  if (timer) {
+    clearInterval(timer)
+    timer = null
   }
 })
+
+async function poll() {
+  if (disposed || polling) return
+  polling = true
+  try {
+    const result = await api.tailLogs(offset)
+    if (disposed) return
+    if (result?.reset) {
+      logs.value = []
+    }
+    const incoming: string[] = result?.lines ?? []
+    if (incoming.length) {
+      for (const text of incoming) {
+        logs.value.push({ id: ++nextId, text })
+      }
+      if (logs.value.length > MAX_LINES) {
+        logs.value.splice(0, logs.value.length - MAX_LINES)
+      }
+      await nextTick()
+      listRef.value?.scrollTo?.({ position: 'bottom' })
+    }
+    if (typeof result?.offset === 'number') {
+      offset = result.offset
+    }
+    status.value = 'streaming'
+  } catch {
+    // The service is starting up or went away; keep the last offset so the
+    // next poll resumes exactly where this one stopped.
+    if (!disposed) status.value = 'retrying'
+  } finally {
+    polling = false
+  }
+}
 
 function clearLogs() {
   logs.value = []

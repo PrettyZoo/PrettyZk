@@ -189,4 +189,8 @@ export const api = {
 
   version: () => request('/api/version'),
   checkLatestVersion: () => request('/api/version/latest'),
+
+  // Log tailing: pass the last known byte offset, get the lines appended since
+  // then plus the offset to use next time. Negative offsets replay history.
+  tailLogs: (offset: number) => request(`/api/logs/tail?offset=${offset}`),
 }

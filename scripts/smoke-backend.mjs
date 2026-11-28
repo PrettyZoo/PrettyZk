@@ -80,6 +80,7 @@ async function checkHealth(p) {
       const response = await fetch(url)
       const body = await response.text()
       if (response.ok && body.includes('"status":"ok"')) {
+        if (!(await checkLogTail(p))) return
         clearTimeout(timer)
         settled = true
         console.log(`[smoke] ok: ${url} -> ${body}`)
@@ -92,6 +93,24 @@ async function checkHealth(p) {
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
   finish(1, `health check failed: ${url}`)
+}
+
+/** The log viewer polls this endpoint; it must answer with a usable payload. */
+async function checkLogTail(p) {
+  const url = `http://127.0.0.1:${p}/api/logs/tail?offset=-1`
+  try {
+    const response = await fetch(url)
+    const body = await response.json()
+    if (!response.ok || !Array.isArray(body.lines) || typeof body.offset !== 'number') {
+      finish(1, `log tail check failed: ${url} -> ${response.status} ${JSON.stringify(body)}`)
+      return false
+    }
+    console.log(`[smoke] ok: ${url} -> ${body.lines.length} lines, offset ${body.offset}`)
+    return true
+  } catch (error) {
+    finish(1, `log tail check failed: ${url} -> ${error.message}`)
+    return false
+  }
 }
 
 child.on('error', (error) => finish(1, `cannot start backend: ${error.message}`))

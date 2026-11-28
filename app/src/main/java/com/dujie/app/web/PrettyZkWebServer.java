@@ -212,6 +212,6 @@ public class PrettyZkWebServer {
             });
         });
 
-        app.sse("/api/logs/stream", client -> logApi.onConnect(client));
+        app.get("/api/logs/tail", logApi::tail);
     }
 }

@@ -140,6 +140,8 @@ const messages: Record<string, Record<string, unknown>> = {
       clear: 'Clear',
       streaming: 'Streaming logs...',
       connecting: 'Connecting...',
+      retrying: 'Log stream interrupted, retrying...',
+      empty: 'No log entries yet',
       connectFailed: 'Failed to connect: {msg}',
     },
     config: {
@@ -289,6 +291,8 @@ const messages: Record<string, Record<string, unknown>> = {
       clear: '清空',
       streaming: '日志流...',
       connecting: '连接中...',
+      retrying: '日志流中断，正在重试…',
+      empty: '暂无日志',
       connectFailed: '连接失败: {msg}',
     },
     config: {
